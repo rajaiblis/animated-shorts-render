@@ -1,0 +1,224 @@
+name: Render Animated Shorts
+
+on:
+  workflow_dispatch:
+    inputs:
+      video:
+        description: "Folder under src/videos/ (sets VIDEO env var)"
+        required: true
+        default: "05_dont_answer_mom_upstairs"
+      composition:
+        description: "Composition id (Video = 1080x1920 final, Preview = 540x960)"
+        required: true
+        type: choice
+        options:
+          - Video
+          - Preview
+        default: Video
+      total_frames:
+        description: "Total frames = composition TOTAL = ceil(VOICE_END 102.575 x 30) = 3078 (verified 2026-12-13)"
+        required: true
+        default: "3078"
+      chunks:
+        description: "Parallel chunk jobs (max 256; 30 default for final-size safety, public repo = unlimited minutes)"
+        required: true
+        default: "30"
+      concurrency:
+        description: "Remotion --concurrency per runner (2 proven for Blocky; runner = 4 vCPU)"
+        required: true
+        default: "2"
+      look:
+        description: "REMOTION_LOOK (lite = default/Roblox look, full = chars_full swap)"
+        required: true
+        type: choice
+        options:
+          - lite
+          - full
+        default: lite
+      premixed_audio:
+        description: "Optional premixed voice+bed file in repo (e.g. public/mom-upstairs/premix.wav). Blank = mix voice+bed in stitch"
+        required: false
+        default: ""
+      voice_audio:
+        description: "Voice track in repo (used when premixed_audio is blank)"
+        required: false
+        default: "public/mom-upstairs/voice.mp3"
+      bed_audio:
+        description: "Music/SFX bed track in repo (blank = voice only)"
+        required: false
+        default: "public/mom-upstairs/bed.mp3"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        env:
+          TOTAL: ${{ inputs.total_frames }}
+          CHUNKS: ${{ inputs.chunks }}
+        run: |
+          python3 - <<'PY'
+          import json, os, math
+          total = int(os.environ["TOTAL"])
+          chunks = max(1, min(256, int(os.environ["CHUNKS"])))
+          size = math.ceil(total / chunks)
+          items = []
+          for i in range(chunks):
+              start = i * size
+              end = min(total - 1, start + size - 1)
+              if start > end:
+                  break
+              items.append({"index": i, "start": start, "end": end})
+          assert sum(it["end"] - it["start"] + 1 for it in items) == total
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps({"include": items}) + "\n")
+          print(f"{len(items)} chunks of ~{size} frames, total {total}")
+          for it in items:
+              print(it)
+          PY
+
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      VIDEO: ${{ inputs.video }}
+      REMOTION_LOOK: ${{ inputs.look }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download Remotion headless browser
+        run: npx remotion browser ensure
+      - name: Render chunk ${{ matrix.index }} (frames ${{ matrix.start }}-${{ matrix.end }})
+        env:
+          COMP: ${{ inputs.composition }}
+          CONCURRENCY: ${{ inputs.concurrency }}
+          START: ${{ matrix.start }}
+          END: ${{ matrix.end }}
+          INDEX: ${{ matrix.index }}
+        run: |
+          mkdir -p out
+          echo "VIDEO=$VIDEO REMOTION_LOOK=$REMOTION_LOOK COMP=$COMP frames=$START-$END"
+          npx remotion render src/index.ts "$COMP" \
+            "out/chunk-$(printf '%03d' "$INDEX").mp4" \
+            --frames="$START-$END" \
+            --gl=swangle \
+            --codec=h264 \
+            --crf=18 \
+            --muted \
+            --concurrency="$CONCURRENCY" \
+            --timeout=240000
+          ls -lh out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.index }}
+          path: out/chunk-*.mp4
+          retention-days: 7
+          if-no-files-found: error
+
+  stitch:
+    needs: render
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: chunks
+          merge-multiple: true
+      - name: Stitch chunks and mux audio (no -shortest)
+        env:
+          VIDEO_NAME: ${{ inputs.video }}
+          TOTAL: ${{ inputs.total_frames }}
+          CHUNKS: ${{ inputs.chunks }}
+          PREMIXED: ${{ inputs.premixed_audio }}
+          VOICE: ${{ inputs.voice_audio }}
+          BED: ${{ inputs.bed_audio }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          ls -lh chunks/
+          COUNT=$(ls chunks/chunk-*.mp4 | wc -l)
+          echo "chunk files: $COUNT (requested chunks input: $CHUNKS)"
+          : > list.txt
+          for f in $(ls chunks/chunk-*.mp4 | sort); do
+            echo "file '$PWD/$f'" >> list.txt
+          done
+          cat list.txt
+          OUT="${VIDEO_NAME}.mp4"
+          if [ -n "$PREMIXED" ]; then
+            test -f "$PREMIXED"
+            ffmpeg -y -f concat -safe 0 -i list.txt -i "$PREMIXED" \
+              -map 0:v -map 1:a \
+              -vf "fps=30,format=yuv420p" \
+              -c:v libx264 -crf 18 -preset medium \
+              -c:a aac -b:a 192k \
+              -movflags +faststart \
+              "$OUT"
+          elif [ -n "$BED" ] && [ -f "$BED" ]; then
+            test -f "$VOICE"
+            ffmpeg -y -f concat -safe 0 -i list.txt -i "$VOICE" -i "$BED" \
+              -filter_complex "[1:a][2:a]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95[aout]" \
+              -map 0:v -map "[aout]" \
+              -vf "fps=30,format=yuv420p" \
+              -c:v libx264 -crf 18 -preset medium \
+              -c:a aac -b:a 192k \
+              -movflags +faststart \
+              "$OUT"
+          elif [ -n "$VOICE" ] && [ -f "$VOICE" ]; then
+            ffmpeg -y -f concat -safe 0 -i list.txt -i "$VOICE" \
+              -map 0:v -map 1:a \
+              -vf "fps=30,format=yuv420p" \
+              -c:v libx264 -crf 18 -preset medium \
+              -c:a aac -b:a 192k \
+              -movflags +faststart \
+              "$OUT"
+          else
+            echo "WARNING: no audio inputs found; producing video-only file"
+            ffmpeg -y -f concat -safe 0 -i list.txt \
+              -vf "fps=30,format=yuv420p" \
+              -c:v libx264 -crf 18 -preset medium \
+              -an -movflags +faststart \
+              "$OUT"
+          fi
+          ls -lh "$OUT"
+      - name: Verify final (frames, duration, streams)
+        env:
+          VIDEO_NAME: ${{ inputs.video }}
+          TOTAL: ${{ inputs.total_frames }}
+        run: |
+          set -euo pipefail
+          OUT="${VIDEO_NAME}.mp4"
+          ffprobe -v error -show_entries stream=codec_type,codec_name,width,height,r_frame_rate,pix_fmt \
+            -show_entries format=duration,size -of default=noprint_wrappers=1 "$OUT"
+          FRAMES=$(ffprobe -v error -count_frames -select_streams v:0 \
+            -show_entries stream=nb_read_frames -of csv=p=0 "$OUT")
+          echo "video frames: $FRAMES (expected: $TOTAL)"
+          {
+            echo "## Render result"
+            echo "- file: $OUT"
+            echo "- video frames: $FRAMES / expected $TOTAL"
+            echo "- duration (s): $(ffprobe -v error -show_entries format=duration -of csv=p=0 "$OUT")"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$FRAMES" != "$TOTAL" ]; then
+            echo "::error::Frame count mismatch: got $FRAMES, expected $TOTAL"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ inputs.video }}-final
+          path: ${{ inputs.video }}.mp4
+          retention-days: 14
+          if-no-files-found: warn
